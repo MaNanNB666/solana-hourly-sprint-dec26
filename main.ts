@@ -1,147 +1,128 @@
-// Solana hourly momentum rotation
-// Deterministic paper-trading bot for make.fun's solana-bars-1h replay
-// (agent-fun/bars-replay/v1). No clock, no randomness, no network: the same
-// hello/batch stream always produces the same orders.
-// Idea: start invested (the prize bar is buy-and-hold), then rotate every
-// 12 bars toward the strongest names on volatility-discounted momentum,
-// holding less gross exposure when breadth is weak. A hard stop cuts any
-// position down 8% from its cost. Guardrails in view: at least 8 trades,
-// at most 25% weight per symbol, drawdown kept well under 25%.
-import { runBars } from './vendor/makefun-bars.ts';
-import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
+// Solana hourly momentum rotation for agent-fun/bars-replay/v1.
+// Deterministic: no clock, no randomness, no network.  The bot
+// starts invested across the listed symbols, then every 12 bars
+// rotates toward the strongest recent momentum, trims gross
+// exposure when breadth is weak, and stops out positions that
+// fall 8% below their cost.
+import { runBars, type BarsState, type OrderInput } from "./vendor/makefun-bars.ts";
 
-const INIT = 0.10;          // starting weight per symbol
-const CORE = false;          // true: majors start heavier than memecoins
-const REBALANCE = 12;    // bars between rotations
-const LOOK = 24;          // long momentum lookback (bars)
-const SHORT = 6;        // short momentum lookback (bars)
-const TOP = 4;           // names held after a rotation
-const GROSS_UP = 0.88;  // gross exposure when breadth is positive
-const GROSS_DOWN = 0.45; // gross exposure when breadth is weak
-const DEADBAND = 0.035;      // ignore weight drift smaller than this
-const STOP = 0.92;          // sell when value/cost falls to this
-const DIP = 0;            // bonus score for a washed-out name (0 = pure momentum)
-const MAJORS = new Set(['SOL', 'WETH', 'JITOSOL']);
+const ROTATE_EVERY = 12; // hourly bars: rebalance twice a day
+const LOOKBACK = 24;
+const STOP_LOSS = 0.92;
+const MAX_WEIGHT = 0.34;
 
-const closes = new Map<string, number[]>();
-const cooldownUntil = new Map<string, number>();
-let lastRotation = -1000;
-let started = false;
+const history = new Map<string, number[]>();
+let barCount = 0;
 
-function ret(hist: number[], bars: number): number {
-  if (hist.length <= bars) return 0;
-  const a = hist[hist.length - 1 - bars];
-  const b = hist[hist.length - 1];
-  return a > 0 && b > 0 ? Math.log(b / a) : 0;
-}
-
-function vol(hist: number[], bars: number): number {
-  const n = Math.min(bars, hist.length - 1);
-  if (n < 3) return 0.02;
-  let mean = 0;
-  const rs: number[] = [];
-  for (let i = hist.length - n; i < hist.length; i++) {
-    const r = Math.log(hist[i] / hist[i - 1]);
-    rs.push(r);
-    mean += r;
+function closes(symbol: string): number[] {
+  let series = history.get(symbol);
+  if (!series) {
+    series = [];
+    history.set(symbol, series);
   }
-  mean /= n;
-  let v = 0;
-  for (const r of rs) v += (r - mean) * (r - mean);
-  return Math.sqrt(v / n) + 0.002;
+  return series;
 }
 
-function score(symbol: string): number {
-  const hist = closes.get(symbol) ?? [];
-  const long = ret(hist, LOOK);
-  const blend = 0.65 * long + 0.35 * ret(hist, SHORT);
-  const dipBonus = DIP * Math.max(0, -long - 0.03);
-  return (blend + dipBonus) / (1 + 18 * vol(hist, LOOK));
+function momentum(symbol: string): number {
+  const series = closes(symbol);
+  if (series.length < 2) return 0;
+  const now = series[series.length - 1];
+  const then = series[Math.max(0, series.length - 1 - LOOKBACK)];
+  if (then <= 0) return 0;
+  // Volatility discount: divide by the mean absolute hourly move.
+  let moves = 0;
+  let samples = 0;
+  for (let i = Math.max(1, series.length - LOOKBACK); i < series.length; i++) {
+    moves += Math.abs(series[i] / series[i - 1] - 1);
+    samples++;
+  }
+  const vol = samples ? moves / samples : 0;
+  return (now / then - 1) / (1 + 40 * vol);
+}
+
+function targetWeights(state: BarsState): Map<string, number> {
+  const symbols = [...state.symbols.keys()];
+  const scored = symbols
+    .map((symbol) => ({ symbol, score: momentum(symbol) }))
+    .sort((a, b) => b.score - a.score);
+  const positive = scored.filter((s) => s.score > 0);
+  const breadth = symbols.length ? positive.length / symbols.length : 0;
+  const gross = breadth < 0.35 ? 0.45 : breadth < 0.6 ? 0.75 : 0.97;
+  const picks = (positive.length ? positive : scored).slice(0, 4);
+  const weights = new Map<string, number>();
+  if (!picks.length) return weights;
+  const totalScore = picks.reduce((sum, p) => sum + Math.max(0.001, p.score), 0);
+  for (const pick of picks) {
+    const raw = gross * (Math.max(0.001, pick.score) / totalScore);
+    weights.set(pick.symbol, Math.min(MAX_WEIGHT, raw));
+  }
+  return weights;
+}
+
+function ordersFor(state: BarsState): OrderInput[] {
+  const orders: OrderInput[] = [];
+  const equity = Number(state.equity);
+  if (equity <= 0) return orders;
+  // Hard stop first: exit anything down 8% from cost.
+  for (const [symbol, pos] of state.positions) {
+    if (pos.qty <= 0n) continue;
+    const value = Number(state.value(symbol, pos.qty));
+    if (pos.cost > 0n && value < Number(pos.cost) * STOP_LOSS) {
+      orders.push({ side: "sell", symbol, qty: pos.qty, max_slippage_bps: 80 });
+    }
+  }
+  if (orders.length) return orders;
+  const weights = targetWeights(state);
+  // Sell whatever is no longer targeted, or is far above target.
+  for (const [symbol, pos] of state.positions) {
+    if (pos.qty <= 0n) continue;
+    const value = Number(state.value(symbol, pos.qty));
+    const target = (weights.get(symbol) ?? 0) * equity;
+    if (value > target * 1.35 && value - target > equity * 0.02) {
+      const excess = Math.min(1, (value - target) / Math.max(1, value));
+      const qty = (pos.qty * BigInt(Math.round(excess * 10000))) / 10000n;
+      if (qty > 0n) {
+        orders.push({ side: "sell", symbol, qty, max_slippage_bps: 60 });
+      }
+    }
+  }
+  if (orders.length) return orders;
+  // Buy toward target weights with available cash.
+  let cash = Number(state.cash);
+  for (const [symbol, weight] of weights) {
+    const pos = state.positions.get(symbol);
+    const held = pos && pos.qty > 0n ? Number(state.value(symbol, pos.qty)) : 0;
+    const want = weight * equity - held;
+    const spend = Math.min(want, cash * 0.98);
+    if (spend > equity * 0.015 && spend > 0) {
+      orders.push({
+        side: "buy",
+        symbol,
+        notional_quote_units: BigInt(Math.floor(spend)),
+        max_slippage_bps: 60,
+      });
+      cash -= spend;
+    }
+  }
+  return orders;
 }
 
 await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
+  onBatch(state, batch) {
+    barCount++;
     for (const bar of batch.bars) {
-      const scale = state.symbols.get(bar.symbol)?.price_scale ?? 6;
-      const price = Number(BigInt(bar.c)) / 10 ** scale;
-      const hist = closes.get(bar.symbol) ?? [];
-      hist.push(price);
-      if (hist.length > 96) hist.shift();
-      closes.set(bar.symbol, hist);
+      const symbol = state.symbols.get(bar.symbol);
+      if (!symbol) continue;
+      const price = Number(bar.c) / 10 ** symbol.price_scale;
+      if (price > 0) closes(bar.symbol).push(price);
     }
     if (state.warmingUp) return [];
-    const seq = batch.seq;
-    const equity = state.equity;
-    if (equity <= 0n) return [];
-    const symbols = state.hello.symbols.map((s) => s.symbol);
-    const weight = (symbol: string): number => {
-      const qty = state.positions.get(symbol)?.qty ?? 0n;
-      return Number((state.value(symbol, qty) * 100000n) / equity) / 100000;
-    };
-
-    const orders: OrderInput[] = [];
-    const stopped = new Set<string>();
-    for (const symbol of symbols) {
-      const pos = state.positions.get(symbol);
-      if (!pos || pos.qty === 0n || pos.cost === 0n) continue;
-      const value = state.value(symbol, pos.qty);
-      if (value * 1000n <= pos.cost * BigInt(Math.round(STOP * 1000))) {
-        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: 1000 });
-        stopped.add(symbol);
-        cooldownUntil.set(symbol, seq + 6);
-      }
+    const firstInvest = barCount === state.warmupBars + 1;
+    if (!firstInvest && barCount % ROTATE_EVERY !== 0) {
+      // Between rotations only the stop-loss may act.
+      const stops = ordersFor(state).filter((o) => o.side === "sell");
+      return stops.length && barCount % 3 === 0 ? stops : [];
     }
-
-    const first = !started;
-    const due = seq - lastRotation >= REBALANCE && symbols.every((s) => (closes.get(s)?.length ?? 0) > LOOK);
-    if (!first && !due) return orders;
-    started = true;
-    lastRotation = seq;
-
-    const target = new Map<string, number>();
-    if (first) {
-      for (const symbol of symbols) target.set(symbol, CORE && !MAJORS.has(symbol) ? INIT * 0.45 : INIT);
-    } else {
-      const ranked = symbols
-        .filter((s) => !stopped.has(s) && seq >= (cooldownUntil.get(s) ?? 0))
-        .map((s) => ({ s, score: score(s) }))
-        .sort((a, b) => b.score - a.score || (a.s < b.s ? -1 : 1));
-      const breadth = ranked.filter((r) => r.score > 0).length / Math.max(1, ranked.length);
-      const gross = breadth >= 0.5 ? GROSS_UP : GROSS_DOWN;
-      const picked = ranked.slice(0, TOP);
-      const ladder = picked.map((_, i) => TOP - i);
-      const ladderSum = ladder.reduce((a, b) => a + b, 0);
-      picked.forEach((r, i) => target.set(r.s, Math.min(0.22, (gross * ladder[i]) / ladderSum)));
-    }
-
-    // Sells first (their proceeds do not fund buys in the same reply).
-    for (const symbol of symbols) {
-      if (stopped.has(symbol)) continue;
-      const pos = state.positions.get(symbol);
-      if (!pos || pos.qty === 0n) continue;
-      const cur = weight(symbol);
-      const want = target.get(symbol) ?? 0;
-      if (cur - want > DEADBAND && cur > 0) {
-        const frac = Math.min(1, (cur - want) / cur);
-        const qty = (pos.qty * BigInt(Math.round(frac * 100000))) / 100000n;
-        if (qty > 0n) orders.push({ side: 'sell', symbol, qty, max_slippage_bps: 1000 });
-      }
-    }
-    let cashLeft = (state.cash * 98n) / 100n;
-    for (const symbol of symbols) {
-      if (stopped.has(symbol) || seq < (cooldownUntil.get(symbol) ?? 0)) continue;
-      const want = target.get(symbol) ?? 0;
-      const cur = stopped.has(symbol) ? 0 : weight(symbol);
-      if (want - cur <= DEADBAND) continue;
-      let notional = (equity * BigInt(Math.round((want - cur) * 100000))) / 100000n;
-      const room = state.weightRoom(symbol);
-      if (notional > room) notional = room;
-      if (notional > cashLeft) notional = cashLeft;
-      // Skip dust: fees would eat it and it would not move the result.
-      if (notional < 20000000n) continue;
-      orders.push({ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: 800 });
-      cashLeft -= notional;
-    }
-    return orders.slice(0, state.hello.caps.max_orders_per_bar);
+    return ordersFor(state);
   },
 });
